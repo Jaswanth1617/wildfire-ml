@@ -1,68 +1,203 @@
+
+import os
 import pickle
-import threading
-import time
-import requests
-from flask import Flask, request, jsonify
 import numpy as np
 
-# Initialize Flask application
+from pathlib import Path
+from flask import Flask, request, jsonify
+
+# ==========================================
+# 1. INITIALIZE FLASK APPLICATION
+# ==========================================
+
 app = Flask(__name__)
 
-# Path to the exported model
-MODEL_PATH = '/content/random_forest_transition_model.pkl'
+# ==========================================
+# 2. LOAD RANDOM FOREST MODEL
+# ==========================================
 
-# Load the trained Random Forest model
-with open(MODEL_PATH, 'rb') as f:
-    model = pickle.load(f)
+BASE_DIR = Path(__file__).resolve().parent
 
-@app.route('/predict', methods=['POST'])
+MODEL_PATH = BASE_DIR / "random_forest_transition_model.pkl"
+
+try:
+    with open(MODEL_PATH, "rb") as file:
+        model = pickle.load(file)
+
+    print("Random Forest model loaded successfully!")
+
+except Exception as e:
+    raise RuntimeError(
+        f"Failed to load ML model from {MODEL_PATH}: {e}"
+    )
+
+
+# ==========================================
+# 3. EXPECTED INPUT FEATURES
+# ==========================================
+
+FEATURES = [
+    "fuel_density",
+    "moisture",
+    "slope_deg",
+    "wind_toward_target_ms",
+    "distance_m"
+]
+
+
+# ==========================================
+# 4. HOME ROUTE
+# ==========================================
+
+@app.route("/", methods=["GET"])
+def home():
+
+    return jsonify({
+        "status": "success",
+        "message": "Wildfire ML Prediction API is running!",
+        "model": "Random Forest",
+        "endpoint": "/predict",
+        "method": "POST",
+        "features": FEATURES
+    })
+
+
+# ==========================================
+# 5. HEALTH CHECK
+# ==========================================
+
+@app.route("/health", methods=["GET"])
+def health():
+
+    return jsonify({
+        "status": "healthy",
+        "model_loaded": model is not None
+    })
+
+
+# ==========================================
+# 6. WILDFIRE PREDICTION API
+# ==========================================
+
+@app.route("/predict", methods=["POST"])
 def predict():
+
     try:
-        # Get JSON data from request
-        data = request.get_json(force=True)
-        
-        # Extract features in correct order
-        # Expected features: ['fuel_density', 'moisture', 'slope_deg', 'wind_toward_target_ms', 'distance_m']
-        features = [
-            float(data['fuel_density']),
-            float(data['moisture']),
-            float(data['slope_deg']),
-            float(data['wind_toward_target_ms']),
-            float(data['distance_m'])
+
+        # Read JSON input
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "status": "error",
+                "message": "Please provide valid JSON input."
+            }), 400
+
+        # Check missing features
+        missing_features = [
+            feature for feature in FEATURES
+            if feature not in data
         ]
-        
-        # Convert to numpy array and reshape for prediction
-        features_arr = np.array([features])
-        
-        # Perform prediction
-        prediction = int(model.predict(features_arr)[0])
-        probability = model.predict_proba(features_arr)[0].tolist()
-        
+
+        if missing_features:
+            return jsonify({
+                "status": "error",
+                "message": "Missing required features.",
+                "missing_features": missing_features
+            }), 400
+
+        # Extract and validate feature values
+        features = []
+
+        for feature in FEATURES:
+
+            try:
+                value = float(data[feature])
+            except (ValueError, TypeError):
+                return jsonify({
+                    "status": "error",
+                    "message": f"{feature} must be a valid number."
+                }), 400
+
+            if not np.isfinite(value):
+                return jsonify({
+                    "status": "error",
+                    "message": f"{feature} must be finite."
+                }), 400
+
+            features.append(value)
+
+        # Convert inputs into NumPy array
+        features_arr = np.array(
+            [features],
+            dtype=float
+        )
+
+        # Check expected feature count
+        if hasattr(model, "n_features_in_"):
+            if model.n_features_in_ != len(FEATURES):
+                raise ValueError(
+                    "Model expects "
+                    f"{model.n_features_in_} features, "
+                    f"but API provides {len(FEATURES)}."
+                )
+
+        # Make prediction
+        prediction = model.predict(features_arr)[0]
+
+        # Convert prediction into Python integer
+        prediction = int(prediction)
+
+        # Calculate prediction probabilities
+        probabilities = model.predict_proba(features_arr)[0]
+
+        # Get actual model class ordering
+        classes = model.classes_
+
+        probability_result = {}
+
+        for class_label, probability in zip(classes, probabilities):
+
+            probability_result[f"class_{int(class_label)}_prob"] = float(
+                probability
+            )
+
+        # Final response
         return jsonify({
-            'status': 'success',
-            'prediction': prediction,
-            'probabilities': {
-                'class_0_prob': probability[0],
-                'class_1_prob': probability[1]
+
+            "status": "success",
+
+            "prediction": prediction,
+
+            "probabilities": probability_result,
+
+            "input_features": {
+                feature: value
+                for feature, value in zip(FEATURES, features)
             }
-        })
-    
+
+        }), 200
+
     except Exception as e:
+
+        app.logger.exception("Prediction failed")
+
         return jsonify({
-            'status': 'error',
-            'message': str(e)
-        }), 400
+            "status": "error",
+            "message": str(e)
+        }), 500
 
-# Function to run Flask server
-def run_flask():
-    # Running on port 5000
-    app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False)
 
-# Start Flask in a background thread so the notebook remains interactive
-flask_thread = threading.Thread(target=run_flask)
-flask_thread.daemon = True
-flask_thread.start()
+# ==========================================
+# 7. LOCAL DEVELOPMENT SERVER
+# ==========================================
 
-# Give the server a couple of seconds to spin up
-time.sleep(2)
-print("Flask API is now running in the background!")
+if __name__ == "__main__":
+
+    port = int(os.environ.get("PORT", 5000))
+
+    app.run(
+        host="0.0.0.0",
+        port=port,
+        debug=False
+    )
